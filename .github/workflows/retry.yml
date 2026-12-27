@@ -66,6 +66,7 @@ jobs:
         if: steps.check.outputs.already_exists == 'false'
         id: retry
         run: |
+          set +e
           end=$((SECONDS + 1080))
           attempt=0
           while [ $SECONDS -lt $end ]; do
