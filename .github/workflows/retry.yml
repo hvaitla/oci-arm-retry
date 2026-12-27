@@ -1,0 +1,147 @@
+name: oci-arm-retry
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Configure OCI CLI
+        run: |
+          mkdir -p ~/.oci
+          printf '%s\n' "${{ secrets.OCI_PRIVATE_KEY }}" > ~/.oci/key.pem
+          chmod 600 ~/.oci/key.pem
+          cat > ~/.oci/config << EOF
+          [DEFAULT]
+          user=${{ secrets.OCI_USER_OCID }}
+          fingerprint=${{ secrets.OCI_FINGERPRINT }}
+          tenancy=${{ secrets.OCI_TENANCY_OCID }}
+          region=${{ secrets.OCI_REGION }}
+          key_file=~/.oci/key.pem
+          EOF
+          chmod 600 ~/.oci/config
+
+      - name: Check if instance already exists
+        id: check
+        run: |
+          existing=$(oci compute instance list \
+            --compartment-id "${{ secrets.OCI_COMPARTMENT_ID }}" \
+            --display-name "vue-market-prod" \
+            --lifecycle-state RUNNING \
+            --query "data[0].id" --raw-output 2>/dev/null || true)
+          if [ -n "$existing" ] && [ "$existing" != "null" ]; then
+            echo "already_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Disable workflow (instance already running)
+        if: steps.check.outputs.already_exists == 'true'
+        run: gh workflow disable retry.yml
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Write cloud-init
+        if: steps.check.outputs.already_exists == 'false'
+        run: |
+          cat > /tmp/cloudinit.yml << 'EOF'
+          #cloud-config
+          ssh_authorized_keys:
+            - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOTlHz7p1sbBJQ3AaBX0T8t0OcI8cHXcYH0RaG8mS/TI vuemarket-deploy
+          EOF
+
+      - name: Retry loop
+        if: steps.check.outputs.already_exists == 'false'
+        id: retry
+        run: |
+          end=$((SECONDS + 1080))
+          attempt=0
+          while [ $SECONDS -lt $end ]; do
+            attempt=$((attempt + 1))
+            echo "Attempt $attempt..."
+            output=$(oci compute instance launch \
+              --compartment-id "${{ secrets.OCI_COMPARTMENT_ID }}" \
+              --availability-domain "${{ secrets.OCI_AD }}" \
+              --shape VM.Standard.A1.Flex \
+              --shape-config '{"ocpus": 4.0, "memoryInGBs": 24.0}' \
+              --image-id "${{ secrets.OCI_IMAGE_ID }}" \
+              --subnet-id "${{ secrets.OCI_SUBNET_ID }}" \
+              --assign-public-ip true \
+              --display-name "vue-market-prod" \
+              --user-data-file /tmp/cloudinit.yml \
+              2>&1)
+            status=$?
+            echo "$output"
+
+            if [ $status -eq 0 ]; then
+              echo "success=true" >> "$GITHUB_OUTPUT"
+              echo "$output" > /tmp/result.json
+              exit 0
+            fi
+
+            if echo "$output" | grep -qiE "Out of capacity|OutOfCapacity|TooManyRequests|InternalError|LimitExceeded"; then
+              echo "Retryable error, waiting 20s..."
+              sleep 20
+              continue
+            fi
+
+            echo "non_retryable=true" >> "$GITHUB_OUTPUT"
+            echo "$output" > /tmp/error.json
+            exit 1
+          done
+        continue-on-error: true
+
+      - name: Get instance public IP
+        if: steps.retry.outputs.success == 'true'
+        id: ip
+        run: |
+          instance_id=$(jq -r '.data.id' /tmp/result.json)
+          sleep 15
+          ip=$(oci compute instance list-vnics \
+            --instance-id "$instance_id" \
+            --query "data[0].\"public-ip\"" --raw-output)
+          echo "ip=$ip" >> "$GITHUB_OUTPUT"
+          echo "instance_id=$instance_id" >> "$GITHUB_OUTPUT"
+
+      - name: Open success issue and disable workflow
+        if: steps.retry.outputs.success == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create \
+            --title "Instance created: vue-market-prod" \
+            --body "Oracle Cloud granted capacity on attempt run $(date -u +%Y-%m-%dT%H:%M:%SZ).
+
+          Instance OCID: ${{ steps.ip.outputs.instance_id }}
+          Public IP: ${{ steps.ip.outputs.ip }}
+
+          SSH once DNS/firewall rules are in place:
+          ssh -i ~/.ssh/oracle_vuemarket opc@${{ steps.ip.outputs.ip }}"
+          gh workflow disable retry.yml
+
+      - name: Open failure issue and disable workflow (non-retryable error)
+        if: steps.retry.outputs.non_retryable == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          error=$(cat /tmp/error.json 2>/dev/null || echo "see workflow logs")
+          gh issue create \
+            --title "Retry loop stopped: non-retryable error" \
+            --body "The retry workflow hit an error that isn't a capacity/rate-limit issue, so it stopped instead of keeping retries futile:
+
+          \`\`\`
+          $error
+          \`\`\`"
+          gh workflow disable retry.yml
